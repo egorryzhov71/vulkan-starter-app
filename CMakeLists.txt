@@ -3,7 +3,8 @@ include(FetchContent)
 
 project(vulkan-starter-app LANGUAGES C CXX)
 
-add_executable(${PROJECT_NAME} source/main.cpp source/graphics_internal.cpp source/application.cpp)
+add_executable(${PROJECT_NAME} source/main.cpp source/graphics_internal.cpp source/application.cpp source/texture_image.cpp)
+target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
 if(LINUX)
 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
@@ -79,7 +80,6 @@ target_sources(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}/imgui_draw.cpp
 	${imgui_SOURCE_DIR}/imgui_tables.cpp
 	${imgui_SOURCE_DIR}/imgui_widgets.cpp
-	${imgui_SOURCE_DIR}/imgui_demo.cpp
 )
 
 if(Vulkan_GLSLC_EXECUTABLE)
@@ -115,9 +115,14 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
-	add_executable(lab2-scene-test tests/lab2_scene_test.cpp)
-	target_include_directories(lab2-scene-test PRIVATE source)
-	target_link_libraries(lab2-scene-test PRIVATE glm::glm)
-	target_compile_features(lab2-scene-test PRIVATE cxx_std_20)
-	add_test(NAME lab2-scene-test COMMAND lab2-scene-test)
+	add_executable(lab3-scene-test tests/lab3_scene_test.cpp)
+	target_include_directories(lab3-scene-test PRIVATE source)
+	target_link_libraries(lab3-scene-test PRIVATE glm::glm)
+	target_compile_features(lab3-scene-test PRIVATE cxx_std_20)
+	add_test(NAME lab3-scene-test COMMAND lab3-scene-test)
+	add_executable(lab3-resource-test tests/lab3_resource_test.cpp source/texture_image.cpp)
+	target_include_directories(lab3-resource-test PRIVATE source)
+	target_include_directories(lab3-resource-test SYSTEM PRIVATE third_party)
+	target_compile_features(lab3-resource-test PRIVATE cxx_std_20)
+	add_test(NAME lab3-resource-test COMMAND lab3-resource-test ${CMAKE_CURRENT_SOURCE_DIR}/assets/pyramid_albedo.png)
 endif()

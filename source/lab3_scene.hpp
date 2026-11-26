@@ -10,11 +10,12 @@
 #include <cstdint>
 #include <vector>
 
-namespace lab2 {
+namespace lab3 {
 
 struct Vertex {
     glm::vec3 position;
     glm::vec3 normal;
+    glm::vec2 uv;
 };
 
 struct Geometry {
@@ -39,8 +40,15 @@ inline Geometry makePyramid() {
         const glm::vec3 c = points[triangles[i + 2]];
         const glm::vec3 normal = glm::normalize(glm::cross(b - a, c - a));
         for (size_t corner = 0; corner < 3; ++corner) {
+            const glm::vec3 point = points[triangles[i + corner]];
+            // Both base triangles share one continuous square texture chart.
+            // Each side has its own chart, with the apex at the top of the image.
+            const glm::vec2 uv = i < 6
+                ? glm::vec2((point.x + 1) * 0.5f, (point.z + 1) * 0.5f)
+                : (corner == 1 ? glm::vec2(0.5f, 1.0f)
+                               : glm::vec2(corner == 0 ? 0.0f : 1.0f, 0.0f));
             result.indices.push_back(static_cast<uint32_t>(result.vertices.size()));
-            result.vertices.push_back({points[triangles[i + corner]], normal});
+            result.vertices.push_back({point, normal, uv});
         }
     }
     return result;

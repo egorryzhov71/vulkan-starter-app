@@ -1,5 +1,7 @@
 #include "application.hpp"
-#include "lab2_scene.hpp"
+#include "lab3_scene.hpp"
+#include "lab3_uniform_layout.hpp"
+#include "texture_image.hpp"
 
 #include <imgui.h>
 #include <glm/glm.hpp>
@@ -12,14 +14,16 @@
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace application {
 namespace {
 
-using lab2::Vertex;
+using lab3::Vertex;
 
 struct alignas(16) SceneUniforms {
     glm::mat4 model;
@@ -29,12 +33,32 @@ struct alignas(16) SceneUniforms {
     glm::vec4 lightDirection;
     glm::vec4 lightColorIntensity;
     glm::vec4 ambientColorIntensity;
-    glm::vec4 albedo;
     glm::vec4 specularShininess;
 };
-static_assert(sizeof(SceneUniforms) == 288);
+static_assert(sizeof(SceneUniforms) == 272);
 static_assert(offsetof(SceneUniforms, cameraPosition) == 192);
-static_assert(offsetof(SceneUniforms, specularShininess) == 272);
+static_assert(offsetof(SceneUniforms, specularShininess) == 256);
+
+struct Model {
+    glm::vec3 position;
+    glm::vec3 rotation;
+    float scale;
+};
+const std::array<Model, 3> initialModels{{
+    {{0, 0, 0}, {0, 0, 0}, 1},
+    {{-2.05f, -0.35f, 1.64f}, {0, -20, 0}, 0.65f},
+    {{2.05f, -0.35f, -1.64f}, {0, 20, 0}, 0.65f}
+}};
+std::array<Model, 3> models = initialModels;
+int selectedModel = 0;
+
+lab3::Camera initialCamera() {
+    lab3::Camera result;
+    // Leave room for all three pyramids and the control panel on the left.
+    result.position = result.position * 1.45f - result.right() * 1.2f;
+    result.orthoHalfHeight = 4.2f;
+    return result;
+}
 
 VkBuffer vertexBuffer = VK_NULL_HANDLE;
 VkBuffer indexBuffer = VK_NULL_HANDLE;
@@ -43,37 +67,37 @@ VmaAllocation indexAllocation = VK_NULL_HANDLE;
 VkBuffer uniformBuffer = VK_NULL_HANDLE;
 VmaAllocation uniformAllocation = VK_NULL_HANDLE;
 void* uniformMapped = nullptr;
+uint32_t uniformStride = 0;
+VkImage textureImage = VK_NULL_HANDLE;
+VmaAllocation textureAllocation = VK_NULL_HANDLE;
+VkImageView textureView = VK_NULL_HANDLE;
+VkSampler textureSampler = VK_NULL_HANDLE;
 VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
 VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
 VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 VkPipeline graphicsPipeline = VK_NULL_HANDLE;
 uint32_t indexCount = 0;
-lab2::Camera camera;
-glm::vec3 position{0};
-glm::vec3 rotation{0};
-float scale = 1;
+lab3::Camera camera = initialCamera();
 float cameraSpeed = 3;
 glm::vec3 lightDirection{0.5f, -1.0f, -0.6f};
 glm::vec3 lightColor{1.0f, 0.95f, 0.85f};
 float lightIntensity = 1;
 glm::vec3 ambientColor{1};
 float ambientIntensity = 0.12f;
-glm::vec3 albedo{0.72f, 0.42f, 0.16f};
 glm::vec3 specularColor{0.9f};
 float shininess = 32;
 
 void resetScene() {
-    camera = lab2::Camera{};
-    position = rotation = glm::vec3(0);
-    scale = 1;
+    camera = initialCamera();
+    models = initialModels;
+    selectedModel = 0;
     cameraSpeed = 3;
     lightDirection = {0.5f, -1.0f, -0.6f};
     lightColor = {1.0f, 0.95f, 0.85f};
     lightIntensity = 1;
     ambientColor = glm::vec3(1);
     ambientIntensity = 0.12f;
-    albedo = {0.72f, 0.42f, 0.16f};
     specularColor = glm::vec3(0.9f);
     shininess = 32;
 }
@@ -82,28 +106,189 @@ void check(VkResult result, const char* message) {
     if (result != VK_SUCCESS) throw std::runtime_error(message);
 }
 
+class StagingBuffer {
+public:
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+
+    StagingBuffer(const void* data, size_t size) {
+        const auto allocator = graphics::internal::context.allocator;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = size;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo memory{};
+        memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        memory.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                       VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        memory.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        VmaAllocationInfo mapped{};
+        check(vmaCreateBuffer(allocator, &info, &memory, &buffer, &allocation, &mapped),
+              "Cannot create staging buffer");
+        std::memcpy(mapped.pMappedData, data, size);
+        const VkResult result = vmaFlushAllocation(allocator, allocation, 0, size);
+        if (result != VK_SUCCESS) {
+            vmaDestroyBuffer(allocator, buffer, allocation);
+            throw std::runtime_error("Cannot flush staging buffer");
+        }
+    }
+
+    ~StagingBuffer() {
+        vmaDestroyBuffer(graphics::internal::context.allocator, buffer, allocation);
+    }
+    StagingBuffer(const StagingBuffer&) = delete;
+    StagingBuffer& operator=(const StagingBuffer&) = delete;
+};
+
+void submitUpload(const std::function<void(VkCommandBuffer)>& record) {
+    const auto& context = graphics::internal::context;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool submitted = false;
+    try {
+        VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        poolInfo.queueFamilyIndex = context.graphics_queue_index;
+        check(vkCreateCommandPool(context.device, &poolInfo, nullptr, &pool),
+              "Cannot create upload command pool");
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        VkCommandBuffer command = VK_NULL_HANDLE;
+        check(vkAllocateCommandBuffers(context.device, &allocate, &command),
+              "Cannot allocate upload command buffer");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(command, &begin), "Cannot begin upload commands");
+        record(command);
+        check(vkEndCommandBuffer(command), "Cannot end upload commands");
+        VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(vkCreateFence(context.device, &fenceInfo, nullptr, &fence),
+              "Cannot create upload fence");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &command;
+        check(vkQueueSubmit(context.graphics_queue, 1, &submit, fence), "Cannot submit upload");
+        submitted = true;
+        check(vkWaitForFences(context.device, 1, &fence, VK_TRUE, UINT64_MAX),
+              "Cannot wait for upload");
+    } catch (...) {
+        if (submitted) vkDeviceWaitIdle(context.device);
+        vkDestroyFence(context.device, fence, nullptr);
+        vkDestroyCommandPool(context.device, pool, nullptr);
+        throw;
+    }
+    vkDestroyFence(context.device, fence, nullptr);
+    vkDestroyCommandPool(context.device, pool, nullptr);
+}
+
 void uploadBuffer(const void* data, size_t size, VkBufferUsageFlags usage,
                   VkBuffer& buffer, VmaAllocation& allocation) {
+    const auto& context = graphics::internal::context;
+    StagingBuffer staging(data, size);
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
-    info.usage = usage;
+    info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VmaAllocationCreateInfo memory{};
-    memory.usage = VMA_MEMORY_USAGE_AUTO;
-    memory.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-                   VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VmaAllocationInfo mapped{};
-    check(vmaCreateBuffer(graphics::internal::context.allocator, &info, &memory,
-                          &buffer, &allocation, &mapped), "Cannot create geometry buffer");
-    std::memcpy(mapped.pMappedData, data, size);
-    check(vmaFlushAllocation(graphics::internal::context.allocator, allocation, 0, size),
-          "Cannot flush geometry buffer");
+    memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    memory.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    check(vmaCreateBuffer(context.allocator, &info, &memory, &buffer, &allocation, nullptr),
+          "Cannot create device-local geometry buffer");
+    submitUpload([&](VkCommandBuffer command) {
+        const VkBufferCopy copy{0, 0, size};
+        vkCmdCopyBuffer(command, staging.buffer, buffer, 1, &copy);
+        VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = usage == VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+            ? VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT : VK_ACCESS_INDEX_READ_BIT;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = buffer;
+        barrier.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                             0, 0, nullptr, 1, &barrier, 0, nullptr);
+    });
+}
+
+void createTexture() {
+    const auto& context = graphics::internal::context;
+    const auto image = lab3::loadTextureImage("assets/pyramid_albedo.png");
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+    if (image.width > properties.limits.maxImageDimension2D ||
+        image.height > properties.limits.maxImageDimension2D)
+        throw std::runtime_error("Texture dimensions exceed the GPU limit");
+    constexpr VkFormat format = VK_FORMAT_R8G8B8A8_SRGB;
+    VkFormatProperties formatProperties{};
+    vkGetPhysicalDeviceFormatProperties(context.physical_device, format, &formatProperties);
+    const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if ((formatProperties.optimalTilingFeatures & required) != required)
+        throw std::runtime_error("GPU does not support the required RGBA8 sRGB texture format");
+    StagingBuffer staging(image.pixels.data(), image.pixels.size());
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {image.width, image.height, 1};
+    info.mipLevels = info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo memory{};
+    memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    memory.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    check(vmaCreateImage(context.allocator, &info, &memory, &textureImage, &textureAllocation, nullptr),
+          "Cannot create device-local texture image");
+    submitUpload([&](VkCommandBuffer command) {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = textureImage;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &barrier);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = info.extent;
+        vkCmdCopyBufferToImage(command, staging.buffer, textureImage,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &barrier);
+    });
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = textureImage;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = format;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    check(vkCreateImageView(context.device, &view, nullptr, &textureView), "Cannot create texture view");
+    VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler.maxLod = 0; // One mip level; no extra sampling effects.
+    check(vkCreateSampler(context.device, &sampler, nullptr, &textureSampler), "Cannot create texture sampler");
 }
 
 void createUniformResources() {
     const auto& context = graphics::internal::context;
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+    if (sizeof(SceneUniforms) > properties.limits.maxUniformBufferRange)
+        throw std::runtime_error("Scene uniform record exceeds the GPU limit");
+    uniformStride = lab3::uniformStride(sizeof(SceneUniforms), properties.limits.minUniformBufferOffsetAlignment);
+    if (uint64_t(uniformStride) * models.size() > std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("Scene uniform buffer exceeds the dynamic offset limit");
     VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    buffer.size = sizeof(SceneUniforms);
+    buffer.size = VkDeviceSize(uniformStride) * models.size();
     buffer.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VmaAllocationCreateInfo memory{};
@@ -116,22 +301,25 @@ void createUniformResources() {
           "Cannot create scene uniform buffer");
     uniformMapped = allocationInfo.pMappedData;
 
-    VkDescriptorSetLayoutBinding binding{};
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1,
+         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}
+    }};
     VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layout.bindingCount = 1;
-    layout.pBindings = &binding;
+    layout.bindingCount = static_cast<uint32_t>(bindings.size());
+    layout.pBindings = bindings.data();
     check(vkCreateDescriptorSetLayout(context.device, &layout, nullptr, &descriptorSetLayout),
           "Cannot create scene descriptor layout");
 
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+    const std::array<VkDescriptorPoolSize, 2> poolSizes{{
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}
+    }};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets = 1;
-    pool.poolSizeCount = 1;
-    pool.pPoolSizes = &poolSize;
+    pool.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
+    pool.pPoolSizes = poolSizes.data();
     check(vkCreateDescriptorPool(context.device, &pool, nullptr, &descriptorPool),
           "Cannot create scene descriptor pool");
     VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -142,13 +330,20 @@ void createUniformResources() {
           "Cannot allocate scene descriptor set");
 
     VkDescriptorBufferInfo bufferInfo{uniformBuffer, 0, sizeof(SceneUniforms)};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = descriptorSet;
-    write.dstBinding = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    write.pBufferInfo = &bufferInfo;
-    vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+    VkDescriptorImageInfo imageInfo{textureSampler, textureView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::array<VkWriteDescriptorSet, 2> writes{};
+    for (auto& write : writes) {
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = descriptorSet;
+        write.descriptorCount = 1;
+    }
+    writes[0].dstBinding = 0;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    writes[0].pBufferInfo = &bufferInfo;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &imageInfo;
+    vkUpdateDescriptorSets(context.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
 VkShaderModule loadShader(const char* path) {
@@ -175,12 +370,13 @@ bool initialize() {
     const auto device = graphics::internal::context.device;
     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
     try {
-        const auto geometry = lab2::makePyramid();
+        const auto geometry = lab3::makePyramid();
         indexCount = static_cast<uint32_t>(geometry.indices.size());
         uploadBuffer(geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                      vertexBuffer, vertexAllocation);
         uploadBuffer(geometry.indices.data(), geometry.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                      indexBuffer, indexAllocation);
+        createTexture();
         createUniformResources();
         vert = loadShader("shaders/pyramid.vert.spv");
         frag = loadShader("shaders/pyramid.frag.spv");
@@ -200,9 +396,10 @@ bool initialize() {
         stages[1].module = frag;
         stages[1].pName = "main";
         VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-        std::array<VkVertexInputAttributeDescription, 2> attributes{{
+        std::array<VkVertexInputAttributeDescription, 3> attributes{{
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
-            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)}
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
+            {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)}
         }};
         VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         input.vertexBindingDescriptionCount = 1;
@@ -267,6 +464,9 @@ void shutdown() {
     vkDestroyPipelineLayout(context.device, pipelineLayout, nullptr);
     vkDestroyDescriptorPool(context.device, descriptorPool, nullptr);
     vkDestroyDescriptorSetLayout(context.device, descriptorSetLayout, nullptr);
+    vkDestroySampler(context.device, textureSampler, nullptr);
+    vkDestroyImageView(context.device, textureView, nullptr);
+    if (textureImage) vmaDestroyImage(context.allocator, textureImage, textureAllocation);
     if (uniformBuffer) vmaDestroyBuffer(context.allocator, uniformBuffer, uniformAllocation);
     if (indexBuffer) vmaDestroyBuffer(context.allocator, indexBuffer, indexAllocation);
     if (vertexBuffer) vmaDestroyBuffer(context.allocator, vertexBuffer, vertexAllocation);
@@ -277,6 +477,11 @@ void shutdown() {
     descriptorSet = VK_NULL_HANDLE;
     uniformBuffer = VK_NULL_HANDLE;
     uniformMapped = nullptr;
+    uniformStride = 0;
+    textureSampler = VK_NULL_HANDLE;
+    textureView = VK_NULL_HANDLE;
+    textureImage = VK_NULL_HANDLE;
+    textureAllocation = VK_NULL_HANDLE;
     indexBuffer = vertexBuffer = VK_NULL_HANDLE;
 }
 
@@ -309,9 +514,9 @@ void update([[maybe_unused]] double time) {
 
     ImGui::SetNextWindowPos(ImVec2(14, 14), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(370, 650), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Lab 2: Camera and Lighting");
-    ImGui::TextUnformatted("Variant 6: square pyramid | 6 triangles");
-    ImGui::TextUnformatted("One directional light | Blinn-Phong");
+    ImGui::Begin("Lab 3: Texture Mapping");
+    ImGui::TextUnformatted("Variant 6: three square pyramids");
+    ImGui::TextUnformatted("One brick texture | Blinn-Phong");
     if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::DragFloat3("Position##camera", &camera.position.x, 0.05f);
         ImGui::SliderFloat("Yaw", &camera.yaw, -180, 180, "%.1f deg");
@@ -327,7 +532,7 @@ void update([[maybe_unused]] double time) {
         camera.nearPlane = std::clamp(camera.nearPlane, 0.01f, 10.0f);
         camera.farPlane = std::clamp(camera.farPlane, camera.nearPlane + 0.1f, 1000.0f);
         ImGui::SliderFloat("Move speed", &cameraSpeed, 0.2f, 10);
-        if (ImGui::Button("Reset camera")) camera = lab2::Camera{};
+        if (ImGui::Button("Reset camera")) camera = initialCamera();
     }
     if (ImGui::CollapsingHeader("Directional light", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::DragFloat3("Ray direction", &lightDirection.x, 0.02f, -1, 1);
@@ -341,23 +546,24 @@ void update([[maybe_unused]] double time) {
         ImGui::SliderFloat("Ambient intensity", &ambientIntensity, 0, 1);
     }
     if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::ColorEdit3("Albedo", &albedo.x);
+        ImGui::TextUnformatted("Albedo: brick texture (512 x 512)");
         ImGui::ColorEdit3("Specular color", &specularColor.x);
         ImGui::SliderFloat("Shininess", &shininess, 1, 256, "%.1f", ImGuiSliderFlags_Logarithmic);
     }
-    if (ImGui::CollapsingHeader("Model transform")) {
-        ImGui::DragFloat3("Position##model", &position.x, 0.02f);
-        ImGui::SliderFloat3("Rotation", &rotation.x, -180, 180, "%.1f deg");
-        ImGui::SliderFloat("Scale", &scale, 0.2f, 2);
+    if (ImGui::CollapsingHeader("Model transform", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Combo("Model", &selectedModel, "Center pyramid\0Left pyramid\0Right pyramid\0");
+        auto& model = models[static_cast<size_t>(selectedModel)];
+        ImGui::DragFloat3("Position##model", &model.position.x, 0.02f);
+        ImGui::SliderFloat3("Rotation", &model.rotation.x, -180, 180, "%.1f deg");
+        ImGui::SliderFloat("Scale", &model.scale, 0.2f, 2);
         if (ImGui::Button("Reset model")) {
-            position = rotation = glm::vec3(0);
-            scale = 1;
+            model = initialModels[static_cast<size_t>(selectedModel)];
         }
     }
     if (ImGui::Button("Reset all (R)")) resetScene();
     ImGui::TextWrapped("WASD: move camera | Q/E: down/up\nArrows or right drag: look\nP: projection | R: reset all");
     ImGui::End();
-    scale = std::clamp(scale, 0.2f, 2.0f);
+    for (auto& model : models) model.scale = std::clamp(model.scale, 0.2f, 2.0f);
     cameraSpeed = std::clamp(cameraSpeed, 0.2f, 10.0f);
     lightIntensity = std::clamp(lightIntensity, 0.0f, 5.0f);
     ambientIntensity = std::clamp(ambientIntensity, 0.0f, 1.0f);
@@ -368,26 +574,29 @@ void render(const graphics::internal::FrameData& fd) {
     const auto& context = graphics::internal::context;
     const auto extent = context.swapchain_extent;
     const float aspect = static_cast<float>(extent.width) / extent.height;
-    glm::mat4 model = glm::translate(glm::mat4(1), position);
-    model = glm::rotate(model, glm::radians(rotation.y), glm::vec3(0, 1, 0));
-    model = glm::rotate(model, glm::radians(rotation.x), glm::vec3(1, 0, 0));
-    model = glm::rotate(model, glm::radians(rotation.z), glm::vec3(0, 0, 1));
-    model = glm::scale(model, glm::vec3(scale));
-
-    const SceneUniforms uniforms{
-        model,
-        camera.projection(aspect) * camera.view(),
-        glm::transpose(glm::inverse(model)),
-        glm::vec4(camera.position, 1),
-        glm::vec4(lightDirection, 0),
-        glm::vec4(lightColor, lightIntensity),
-        glm::vec4(ambientColor, ambientIntensity),
-        glm::vec4(albedo, 1),
-        glm::vec4(specularColor, shininess)
-    };
-    std::memcpy(uniformMapped, &uniforms, sizeof(uniforms));
-    check(vmaFlushAllocation(context.allocator, uniformAllocation, 0, sizeof(uniforms)),
-          "Cannot flush scene uniform buffer");
+    const glm::mat4 viewProjection = camera.projection(aspect) * camera.view();
+    // prepare() has waited for the previous frame, so the shared mapped UBO is no longer in use.
+    for (size_t i = 0; i < models.size(); ++i) {
+        const auto& transform = models[i];
+        glm::mat4 model = glm::translate(glm::mat4(1), transform.position);
+        model = glm::rotate(model, glm::radians(transform.rotation.y), glm::vec3(0, 1, 0));
+        model = glm::rotate(model, glm::radians(transform.rotation.x), glm::vec3(1, 0, 0));
+        model = glm::rotate(model, glm::radians(transform.rotation.z), glm::vec3(0, 0, 1));
+        model = glm::scale(model, glm::vec3(transform.scale));
+        const SceneUniforms uniforms{
+            model,
+            viewProjection,
+            glm::transpose(glm::inverse(model)),
+            glm::vec4(camera.position, 1),
+            glm::vec4(lightDirection, 0),
+            glm::vec4(lightColor, lightIntensity),
+            glm::vec4(ambientColor, ambientIntensity),
+            glm::vec4(specularColor, shininess)
+        };
+        std::memcpy(static_cast<char*>(uniformMapped) + i * uniformStride, &uniforms, sizeof(uniforms));
+    }
+    check(vmaFlushAllocation(context.allocator, uniformAllocation, 0, VK_WHOLE_SIZE),
+          "Cannot flush dynamic scene uniform buffer");
 
     check(vkResetCommandBuffer(fd.command_buffer, 0), "Cannot reset command buffer");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -410,9 +619,12 @@ void render(const graphics::internal::FrameData& fd) {
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(fd.command_buffer, 0, 1, &vertexBuffer, &offset);
     vkCmdBindIndexBuffer(fd.command_buffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
-    vkCmdDrawIndexed(fd.command_buffer, indexCount, 1, 0, 0, 0);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(models.size()); ++i) {
+        const uint32_t dynamicOffset = i * uniformStride;
+        vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                pipelineLayout, 0, 1, &descriptorSet, 1, &dynamicOffset);
+        vkCmdDrawIndexed(fd.command_buffer, indexCount, 1, 0, 0, 0);
+    }
     vkCmdEndRenderPass(fd.command_buffer);
     check(vkEndCommandBuffer(fd.command_buffer), "Cannot end command buffer");
 }

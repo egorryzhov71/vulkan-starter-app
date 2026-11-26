@@ -108,18 +108,22 @@ if(GLSLC_FOUND)
 
 	compile_shader(pyramid.vert)
 	compile_shader(pyramid.frag)
+	compile_shader(shadow.vert)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)
 endif()
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lab3_scene_test.cpp")
 	add_executable(lab3-scene-test tests/lab3_scene_test.cpp)
 	target_include_directories(lab3-scene-test PRIVATE source)
 	target_link_libraries(lab3-scene-test PRIVATE glm::glm)
 	target_compile_features(lab3-scene-test PRIVATE cxx_std_20)
 	add_test(NAME lab3-scene-test COMMAND lab3-scene-test)
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lab3_resource_test.cpp")
 	add_executable(lab3-resource-test tests/lab3_resource_test.cpp source/texture_image.cpp)
 	target_include_directories(lab3-resource-test PRIVATE source)
 	target_include_directories(lab3-resource-test SYSTEM PRIVATE third_party)

@@ -7,6 +7,7 @@ layout(location = 2) in vec2 inUV;
 layout(location = 0) out vec3 worldPosition;
 layout(location = 1) out vec3 worldNormal;
 layout(location = 2) out vec2 textureUV;
+layout(location = 3) out vec4 lightClipPosition;
 
 layout(set = 0, binding = 0, std140) uniform SceneUniforms {
     mat4 model;
@@ -17,6 +18,8 @@ layout(set = 0, binding = 0, std140) uniform SceneUniforms {
     vec4 lightColorIntensity;
     vec4 ambientColorIntensity;
     vec4 specularShininess;
+    mat4 lightViewProjection;
+    vec4 albedoOverride;
 } scene;
 
 void main()
@@ -25,5 +28,6 @@ void main()
     worldPosition = position.xyz;
     worldNormal = mat3(scene.normalMatrix) * inNormal;
     textureUV = inUV;
+    lightClipPosition = scene.lightViewProjection * position;
     gl_Position = scene.viewProjection * position;
 }

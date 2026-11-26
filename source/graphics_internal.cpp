@@ -395,7 +395,7 @@ Context context;
 bool initialize(GLFWwindow* const window) {
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	auto ibr = ib.require_api_version(VK_API_VERSION_1_3)
 				 .request_validation_layers()
 				 .use_default_debug_messenger()
 				 .build();
@@ -417,12 +417,18 @@ bool initialize(GLFWwindow* const window) {
 	}
 
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
+	const VkPhysicalDeviceVulkan13Features required_features = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+		.dynamicRendering = VK_TRUE,
+	};
 
 	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
+						 .set_required_features_13(required_features)
 						 .require_present()
 						 .select();
 	if (!pds_result) {
-		std::cerr << pds_result.error().message() << '\n';
+		std::cerr << "Cannot select a Vulkan 1.3 device with dynamic rendering: "
+				  << pds_result.error().message() << '\n';
 		return false;
 	}
 

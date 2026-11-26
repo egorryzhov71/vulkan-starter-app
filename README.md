@@ -1,37 +1,26 @@
 # Vulkan Starter App
 
-Lab 3, variant 6, grade 3: texture mapping based on the previous laboratory's
-square pyramid, movable camera, and directional Blinn-Phong lighting. The scene
-contains three pyramids with independent transforms. They share one albedo
-texture, one dynamic uniform buffer, and one descriptor set.
+Lab 4, variant 6, grade 3: directional shadow mapping for three textured square
+pyramids and a floor. The pyramids retain independent transforms, a shared
+brick texture, and Blinn-Phong lighting from Lab 3.
 
 ## Base assignment
 
 | Requirement | Implementation |
 | --- | --- |
-| Load one texture from the filesystem | `std::ifstream` reads `assets/pyramid_albedo.png`; `stbi_load_from_memory` decodes it into RGBA pixels. |
-| Add texture coordinates to vertices | Each side uses a triangular UV chart; the two base triangles share a continuous square chart. |
-| Use the texture as albedo | The fragment shader samples the image for the base color used by Blinn-Phong lighting. |
-| Store vertex and index data in GPU memory | Temporary staging buffers upload geometry into buffers requiring `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`. |
-| Use one dynamic uniform buffer | Three model records share one allocation; each record's stride respects `minUniformBufferOffsetAlignment`. |
-| Share one descriptor set | Binding 0 is a dynamic uniform buffer; binding 1 is a combined image sampler. Each draw binds the set with its model's dynamic offset. |
-| Use uniform buffers instead of push constants | Model transforms, camera, lighting, and material properties are supplied through the uniform buffer. No push constants are used. |
-
-The texture image uses `VK_FORMAT_R8G8B8A8_SRGB`, with a linear sampler and one
-mip level. This implements the grade 3 scope: one texture shared by the models,
-without animated sampling effects, specular maps, or emissive maps. The camera,
-lighting, specular color, and shininess controls remain available.
-
-On Apple Silicon, GPU and CPU memory share the same physical memory, so there
-is no separate VRAM chip. The Vulkan resources still use device-local memory
-and receive their contents through GPU copy commands from staging buffers.
+| Generate a shadow map each frame | A vertex-only pipeline draws the scene into a 2048 × 2048 depth image using `vkCmdBeginRendering` and `vkCmdEndRendering`. |
+| Project from the light | A look-at matrix aligns the view with the light rays, and an orthographic projection defines the coverage. |
+| Compare depth in the main pass | Descriptor binding 2 pairs the depth image with a `VK_COMPARE_OP_LESS` sampler. The fragment shader samples it as `sampler2DShadow` to attenuate directional light. |
+| Display shadows on a floor | The floor and three pyramids share the vertex and index buffers. Each draw selects its transform and material through a dynamic uniform offset. |
+| Adjust the shadow map in real time | ImGui exposes light projection width, constant depth bias, and slope depth bias. |
 
 ## Requirements
 
 - A C++20 compiler and CMake 3.20 or newer.
 - Git; CMake downloads GLFW, vk-bootstrap, Vulkan Memory Allocator, and ImGui.
-- The Vulkan SDK, including `glslc`, plus a working Vulkan driver. On macOS,
-  configure the SDK environment and MoltenVK before building and running.
+- The Vulkan SDK, including `glslc`, and a Vulkan 1.3 driver with
+  `dynamicRendering` support. On macOS, configure the SDK environment and
+  MoltenVK before building and running.
 - GLM installed with its CMake package configuration (`glmConfig.cmake`). If CMake
   cannot find it, pass `-Dglm_DIR=/path/to/glm/cmake/config/directory` when configuring.
 - Make for the `debug` and `release` presets, Visual Studio 2022 for the MSVC presets,
@@ -73,10 +62,10 @@ For release, use `mingw-release`, build `build-release`, and run
 `.\build-release\vulkan-starter-app.exe`. Use a separate build directory when
 switching between MinGW and Visual Studio generators.
 
-The build compiles `shaders/pyramid.vert` and `shaders/pyramid.frag` into `.spv`
-files. Keep the working directory at the repository root when launching: the
-application loads the shaders and `assets/pyramid_albedo.png` through relative
-paths. The texture is included in the repository.
+The build compiles `shaders/pyramid.vert`, `shaders/pyramid.frag`, and
+`shaders/shadow.vert` into `.spv` files. Launch from the repository root so the
+application can load the shaders and `assets/pyramid_albedo.png` using relative
+paths.
 
 The Unix presets use Makefiles. If a build directory was previously configured
 with Ninja or another generator, move it aside before configuring with these presets.
@@ -89,18 +78,20 @@ with Ninja or another generator, move it aside before configuring with these pre
 | W / A / S / D | Move the camera forward / left / back / right |
 | Q / E | Move the camera down / up |
 | P | Toggle perspective and orthographic projection |
-| R | Reset the camera, lighting, material, and all model transforms |
+| R | Reset the camera, lighting, material, model transforms, and shadow settings |
 
 Camera controls pause while ImGui captures the corresponding keyboard or mouse
 input. Use the ImGui panel to edit camera position, orientation, field of view,
 clipping planes, light direction/color/intensity, ambient color/intensity,
 specular color, and shininess. Select a pyramid in the model controls to edit
-its position, rotation, and scale. The base color comes directly from the
-shared texture.
+its position, rotation, and scale. The **Shadow mapping** panel controls the
+square orthographic projection's width in world units and the two raster depth
+bias factors.
 
 ## Tests
 
-The build includes two test executables:
+CTest registers the previous lab's test executables when their sources are
+present:
 
 - `lab3-scene-test` checks pyramid winding, procedural normals, UV range and
   nondegeneracy, continuity across the base's shared edge, the camera basis,
